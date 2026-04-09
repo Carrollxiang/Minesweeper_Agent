@@ -6,9 +6,10 @@ from typing import Optional
 
 import cv2
 import numpy as np
+import pyautogui
 from PIL import ImageGrab
 
-from minesweeper_board import Board, InferenceResult
+from minesweeper_board import Board, InferenceResult, Pos
 
 TEMPLATE_DIR = "templates_png"
 DEFAULT_ROWS = 16
@@ -100,6 +101,14 @@ class BoardAnalysis:
     consistency_errors: list[str]
     inference: InferenceResult
     probability_matrix: np.ndarray
+
+
+@dataclass
+class ClickAction:
+    pos: Pos
+    button: str
+    screen_x: int
+    screen_y: int
 
 
 def load_templates(template_dir: str, use_color: bool = True):
@@ -329,3 +338,29 @@ def analyze_recognized_state(
         inference=inference,
         probability_matrix=probability_matrix,
     )
+
+
+def cell_center_on_screen(geom: BoardGeometry, pos: Pos) -> tuple[int, int]:
+    x = int(round(geom.x0 + (pos.c + 0.5) * geom.cell_w))
+    y = int(round(geom.y0 + (pos.r + 0.5) * geom.cell_h))
+    return x, y
+
+
+def build_click_actions(geom: BoardGeometry, analysis: BoardAnalysis) -> list[ClickAction]:
+    actions: list[ClickAction] = []
+
+    for pos in sorted(analysis.inference.must_flag, key=lambda item: (item.r, item.c)):
+        x, y = cell_center_on_screen(geom, pos)
+        actions.append(ClickAction(pos=pos, button="right", screen_x=x, screen_y=y))
+
+    for pos in sorted(analysis.inference.safe_to_open, key=lambda item: (item.r, item.c)):
+        x, y = cell_center_on_screen(geom, pos)
+        actions.append(ClickAction(pos=pos, button="left", screen_x=x, screen_y=y))
+
+    return actions
+
+
+def execute_click_actions(actions: list[ClickAction], click_interval: float = 0.05) -> int:
+    for action in actions:
+        pyautogui.click(x=action.screen_x, y=action.screen_y, button=action.button, interval=click_interval)
+    return len(actions)

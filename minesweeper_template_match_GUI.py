@@ -1,7 +1,9 @@
 import sys
+import ctypes
+import ctypes.wintypes
 
 import cv2
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -26,7 +28,13 @@ from minesweeper_recognition_backend import (
     BoardGeometry,
     TemplateMatchingRecognizer,
     analyze_recognized_state,
+    build_click_actions,
+    execute_click_actions,
 )
+
+WM_HOTKEY = 0x0312
+HOTKEY_ID_STOP = 1
+VK_NUMPAD1 = 0x61
 
 
 def cv_to_qpixmap(img_bgr, max_width: int = 900, max_height: int = 620) -> QPixmap:
@@ -83,10 +91,17 @@ class MinesweeperRecognizerWindow(QMainWindow):
         super().__init__()
         self.recognizer = TemplateMatchingRecognizer()
         self.board = None
+        self.hotkey_registered = False
+        self.auto_running = False
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setSingleShot(True)
+        self.auto_timer.timeout.connect(self.run_auto_cycle)
         self.setWindowTitle("Minesweeper Dynamic Recognizer")
         self.resize(1400, 900)
         self._build_ui()
         self._set_default_values()
+        self.set_auto_button_state(False, "Paused")
+        self.register_global_hotkeys()
 
     def _build_ui(self):
         central = QWidget()
@@ -125,7 +140,11 @@ class MinesweeperRecognizerWindow(QMainWindow):
         self.capture_button.clicked.connect(self.capture_and_update)
         controls_layout.addWidget(self.capture_button, 6, 0, 1, 2)
 
-        self.status_label = QLabel("Set the board region and click the button to recognize.")
+        self.takeover_button = QPushButton("Take Over")
+        self.takeover_button.clicked.connect(self.toggle_auto_mode)
+        controls_layout.addWidget(self.takeover_button, 7, 0, 1, 2)
+
+        self.status_label = QLabel("Set the board region and click the button to recognize. Global stop hotkey: Numpad 1")
         self.status_label.setWordWrap(True)
 
         controls_panel.addWidget(controls_group)
@@ -186,26 +205,113 @@ class MinesweeperRecognizerWindow(QMainWindow):
             cols=self.cols_spin.value(),
         )
 
+    def set_auto_button_state(self, running: bool, status_text: str):
+        self.auto_running = running
+        if running:
+            self.takeover_button.setText(f"Running ({status_text})")
+            self.takeover_button.setStyleSheet("background-color: #2e7d32; color: white; font-weight: bold;")
+        else:
+            self.takeover_button.setText(f"Paused ({status_text})")
+            self.takeover_button.setStyleSheet("background-color: #c62828; color: white; font-weight: bold;")
+
+    def refresh_recognition(self) -> tuple[BoardGeometry, BoardAnalysis]:
+        geom = self.current_geometry()
+        if geom.x1 <= geom.x0 or geom.y1 <= geom.y0:
+            raise ValueError("Bottom-right coordinates must be greater than top-left coordinates.")
+
+        recognition = self.recognizer.recognize_board(geom)
+        analysis = analyze_recognized_state(recognition.recognized_state, board=self.board)
+        self.board = analysis.board
+
+        self.result_text.setPlainText(analysis.board.board_text())
+        self.inference_text.setPlainText(format_inference_text(analysis))
+        self.preview_label.setPixmap(cv_to_qpixmap(recognition.preview_image))
+        self.status_label.setText(
+            f"Updated successfully. Region=({geom.x0}, {geom.y0}) -> ({geom.x1}, {geom.y1}), "
+            f"grid={geom.rows} x {geom.cols}, cell={geom.cell_w:.2f} x {geom.cell_h:.2f}px"
+        )
+        return geom, analysis
+
+    def toggle_auto_mode(self):
+        if self.auto_running:
+            self.pause_auto_mode("Paused by user")
+            self.status_label.setText("Automatic takeover paused by user.")
+            return
+
+        try:
+            self.capture_button.setEnabled(False)
+            self.set_auto_button_state(True, "Running")
+            self.run_auto_cycle()
+        except Exception as exc:
+            self.capture_button.setEnabled(True)
+            self.set_auto_button_state(False, "Error")
+            self.status_label.setText(f"Recognition failed: {exc}")
+            QMessageBox.critical(self, "Takeover Failed", str(exc))
+
+    def pause_auto_mode(self, reason: str):
+        self.auto_timer.stop()
+        self.capture_button.setEnabled(True)
+        self.set_auto_button_state(False, reason)
+
+    def run_auto_cycle(self):
+        if not self.auto_running:
+            return
+
+        try:
+            geom, analysis = self.refresh_recognition()
+            actions = build_click_actions(geom, analysis)
+
+            if not actions:
+                self.pause_auto_mode("No deterministic moves")
+                self.status_label.setText("Automatic takeover paused: no safe_to_open or must_flag moves were found.")
+                return
+
+            click_count = execute_click_actions(actions)
+            self.status_label.setText(
+                f"Automatic takeover running. Executed {click_count} clicks, then waiting for the next recognition cycle."
+            )
+            self.auto_timer.start(250)
+        except Exception as exc:
+            self.pause_auto_mode("Error")
+            self.status_label.setText(f"Automatic takeover stopped: {exc}")
+            QMessageBox.critical(self, "Takeover Failed", str(exc))
+
     def capture_and_update(self):
         try:
-            geom = self.current_geometry()
-            if geom.x1 <= geom.x0 or geom.y1 <= geom.y0:
-                raise ValueError("Bottom-right coordinates must be greater than top-left coordinates.")
-
-            recognition = self.recognizer.recognize_board(geom)
-            analysis = analyze_recognized_state(recognition.recognized_state, board=self.board)
-            self.board = analysis.board
-
-            self.result_text.setPlainText(analysis.board.board_text())
-            self.inference_text.setPlainText(format_inference_text(analysis))
-            self.preview_label.setPixmap(cv_to_qpixmap(recognition.preview_image))
-            self.status_label.setText(
-                f"Updated successfully. Region=({geom.x0}, {geom.y0}) -> ({geom.x1}, {geom.y1}), "
-                f"grid={geom.rows} x {geom.cols}, cell={geom.cell_w:.2f} x {geom.cell_h:.2f}px"
-            )
+            self.refresh_recognition()
         except Exception as exc:
             self.status_label.setText(f"Recognition failed: {exc}")
             QMessageBox.critical(self, "Recognition Failed", str(exc))
+
+    def register_global_hotkeys(self):
+        if sys.platform != "win32":
+            self.status_label.setText("Global hotkey is only enabled on Windows.")
+            return
+
+        registered = ctypes.windll.user32.RegisterHotKey(int(self.winId()), HOTKEY_ID_STOP, 0, VK_NUMPAD1)
+        self.hotkey_registered = bool(registered)
+        if not self.hotkey_registered:
+            self.status_label.setText("Failed to register global stop hotkey Numpad 1.")
+
+    def unregister_global_hotkeys(self):
+        if self.hotkey_registered and sys.platform == "win32":
+            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), HOTKEY_ID_STOP)
+            self.hotkey_registered = False
+
+    def nativeEvent(self, eventType, message):
+        msg = ctypes.wintypes.MSG.from_address(int(message))
+        if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID_STOP:
+            if self.auto_running:
+                self.pause_auto_mode("Stopped by hotkey")
+                self.status_label.setText("Automatic takeover stopped by global hotkey Numpad 1.")
+            else:
+                self.status_label.setText("Global hotkey Numpad 1 received. Automatic takeover is not running.")
+            return True, 0
+        return super().nativeEvent(eventType, message)
+
+    def closeEvent(self, event):
+        self.unregister_global_hotkeys()
+        super().closeEvent(event)
 
 
 def main():
