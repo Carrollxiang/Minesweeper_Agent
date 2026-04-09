@@ -52,6 +52,10 @@ VALID_TEMPLATE_NAMES = [
     "type8",
 ]
 
+NON_NUMBER_TEMPLATE_NAMES = ["closed", "flag", "type0"]
+NUMBER_TEMPLATE_NAMES = ["type1", "type2", "type3", "type4", "type5", "type6", "type7", "type8"]
+COLOR_NUMBER_TEMPLATE_NAMES = ["type1", "type2", "type3", "type4", "type5", "type6"]
+
 
 @dataclass
 class BoardGeometry:
@@ -204,7 +208,83 @@ def compare_with_templates(cell_proc, templates, method="mae"):
     return best, second, scores
 
 
-def classify_cell(cell_bgr, templates, use_color=True, method="mae"):
+def build_foreground_mask(img_bgr: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    sat_mask = hsv[:, :, 1] > 60
+    dark_mask = hsv[:, :, 2] < 140
+    return sat_mask | dark_mask
+
+
+def extract_color_signature(img_bgr: np.ndarray) -> Optional[dict]:
+    mask = build_foreground_mask(img_bgr)
+    pixel_count = int(mask.sum())
+    if pixel_count < 12:
+        return None
+
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    mean_bgr = img_bgr[mask].mean(axis=0)
+    mean_hsv = hsv[mask].mean(axis=0)
+    mask_ratio = pixel_count / float(mask.size)
+    return {
+        "mean_bgr": mean_bgr,
+        "mean_hsv": mean_hsv,
+        "mask_ratio": mask_ratio,
+        "pixel_count": pixel_count,
+    }
+
+
+def build_number_color_profiles(templates: dict[str, np.ndarray]) -> dict[str, dict]:
+    profiles = {}
+    for name in COLOR_NUMBER_TEMPLATE_NAMES:
+        template = templates.get(name)
+        if template is None:
+            continue
+        signature = extract_color_signature(template)
+        if signature is not None:
+            profiles[name] = signature
+    return profiles
+
+
+def score_color_signature(signature: dict, profile: dict) -> float:
+    bgr_dist = float(np.linalg.norm(signature["mean_bgr"] - profile["mean_bgr"]))
+    hsv_dist = float(np.linalg.norm(signature["mean_hsv"] - profile["mean_hsv"]))
+    ratio_dist = abs(signature["mask_ratio"] - profile["mask_ratio"])
+    return bgr_dist + 0.35 * hsv_dist + 180.0 * ratio_dist
+
+
+def classify_number_by_color(cell_proc: np.ndarray, color_profiles: dict[str, dict]) -> Optional[dict]:
+    signature = extract_color_signature(cell_proc)
+    if signature is None:
+        return None
+
+    scores = []
+    for name, profile in color_profiles.items():
+        scores.append((name, score_color_signature(signature, profile)))
+
+    if not scores:
+        return None
+
+    scores.sort(key=lambda item: item[1])
+    best_name, best_score = scores[0]
+    second_name, second_score = scores[1] if len(scores) > 1 else (None, None)
+    margin = None if second_score is None else second_score - best_score
+
+    if best_score > 140:
+        return None
+    if margin is not None and margin < 8:
+        return None
+
+    return {
+        "name": best_name,
+        "state": STATE_MAP.get(best_name, 99),
+        "score": best_score,
+        "second_name": second_name,
+        "second_score": second_score,
+        "margin": margin,
+    }
+
+
+def classify_cell(cell_bgr, templates, color_profiles=None, use_color=True, method="mae"):
     cell_proc = preprocess_cell(cell_bgr, use_color=use_color)
     if cell_proc is None:
         return {
@@ -215,6 +295,55 @@ def classify_cell(cell_bgr, templates, use_color=True, method="mae"):
             "second_score": None,
             "margin": None,
         }
+
+    color_signature = extract_color_signature(cell_proc) if color_profiles is not None else None
+
+    non_number_templates = {name: templates[name] for name in NON_NUMBER_TEMPLATE_NAMES if name in templates}
+    best, second, _ = compare_with_templates(cell_proc, non_number_templates, method=method)
+    best_name, best_score = best
+    second_name, second_score = second if second is not None else (None, None)
+
+    if best_name == "closed" and best_score < 32:
+        margin = None if second is None else second_score - best_score
+        return {
+            "name": best_name,
+            "state": STATE_MAP.get(best_name, 99),
+            "score": best_score,
+            "second_name": second_name,
+            "second_score": second_score,
+            "margin": margin,
+        }
+
+    if best_name == "flag" and best_score < 42:
+        margin = None if second is None else second_score - best_score
+        return {
+            "name": best_name,
+            "state": STATE_MAP.get(best_name, 99),
+            "score": best_score,
+            "second_name": second_name,
+            "second_score": second_score,
+            "margin": margin,
+        }
+
+    if color_profiles is not None and color_signature is not None:
+        color_result = classify_number_by_color(cell_proc, color_profiles)
+        if color_result is not None:
+            return color_result
+
+    # Only accept type0 early when the cell lacks a strong digit-colored foreground.
+    if best_name == "type0" and best_score < 42:
+        mask_ratio = color_signature["mask_ratio"] if color_signature is not None else 0.0
+        pixel_count = color_signature["pixel_count"] if color_signature is not None else 0
+        if pixel_count <= 12 or mask_ratio < 0.08:
+            margin = None if second is None else second_score - best_score
+            return {
+                "name": best_name,
+                "state": STATE_MAP.get(best_name, 99),
+                "score": best_score,
+                "second_name": second_name,
+                "second_score": second_score,
+                "margin": margin,
+            }
 
     best, second, _ = compare_with_templates(cell_proc, templates, method=method)
     best_name, best_score = best
@@ -302,6 +431,7 @@ class TemplateMatchingRecognizer:
         self.use_color = use_color
         self.match_method = match_method
         self.templates = load_templates(template_dir, use_color=use_color)
+        self.number_color_profiles = build_number_color_profiles(self.templates)
 
     def recognize_board(
         self,
@@ -328,7 +458,13 @@ class TemplateMatchingRecognizer:
                 if not should_classify_cell(board, geom, r, c, incremental):
                     continue
                 cell = crop_cell(img, geom, r, c)
-                info = classify_cell(cell, self.templates, use_color=self.use_color, method=self.match_method)
+                info = classify_cell(
+                    cell,
+                    self.templates,
+                    color_profiles=self.number_color_profiles,
+                    use_color=self.use_color,
+                    method=self.match_method,
+                )
                 recognized_state[r, c] = info["state"]
                 board_info[r][c] = info
 
