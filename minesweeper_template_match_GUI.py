@@ -1,8 +1,12 @@
 import sys
-import ctypes
-import ctypes.wintypes
+import os
 
 import cv2
+
+# Avoid Qt trying to change DPI awareness after another component already did.
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")
+os.environ.setdefault("QT_QPA_PLATFORM", "windows:dpiawareness=0")
+
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QFont, QImage, QPixmap
 from PyQt6.QtWidgets import (
@@ -31,11 +35,6 @@ from minesweeper_recognition_backend import (
     build_click_actions,
     execute_click_actions,
 )
-
-WM_HOTKEY = 0x0312
-HOTKEY_ID_STOP = 1
-VK_NUMPAD1 = 0x61
-
 
 def cv_to_qpixmap(img_bgr, max_width: int = 900, max_height: int = 620) -> QPixmap:
     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
@@ -91,7 +90,6 @@ class MinesweeperRecognizerWindow(QMainWindow):
         super().__init__()
         self.recognizer = TemplateMatchingRecognizer()
         self.board = None
-        self.hotkey_registered = False
         self.auto_running = False
         self.auto_timer = QTimer(self)
         self.auto_timer.setSingleShot(True)
@@ -101,7 +99,6 @@ class MinesweeperRecognizerWindow(QMainWindow):
         self._build_ui()
         self._set_default_values()
         self.set_auto_button_state(False, "Paused")
-        self.register_global_hotkeys()
 
     def _build_ui(self):
         central = QWidget()
@@ -144,7 +141,7 @@ class MinesweeperRecognizerWindow(QMainWindow):
         self.takeover_button.clicked.connect(self.toggle_auto_mode)
         controls_layout.addWidget(self.takeover_button, 7, 0, 1, 2)
 
-        self.status_label = QLabel("Set the board region and click the button to recognize. Global stop hotkey: Numpad 1")
+        self.status_label = QLabel("Set the board region and click the button to recognize.")
         self.status_label.setWordWrap(True)
 
         controls_panel.addWidget(controls_group)
@@ -283,35 +280,6 @@ class MinesweeperRecognizerWindow(QMainWindow):
             self.status_label.setText(f"Recognition failed: {exc}")
             QMessageBox.critical(self, "Recognition Failed", str(exc))
 
-    def register_global_hotkeys(self):
-        if sys.platform != "win32":
-            self.status_label.setText("Global hotkey is only enabled on Windows.")
-            return
-
-        registered = ctypes.windll.user32.RegisterHotKey(int(self.winId()), HOTKEY_ID_STOP, 0, VK_NUMPAD1)
-        self.hotkey_registered = bool(registered)
-        if not self.hotkey_registered:
-            self.status_label.setText("Failed to register global stop hotkey Numpad 1.")
-
-    def unregister_global_hotkeys(self):
-        if self.hotkey_registered and sys.platform == "win32":
-            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), HOTKEY_ID_STOP)
-            self.hotkey_registered = False
-
-    def nativeEvent(self, eventType, message):
-        msg = ctypes.wintypes.MSG.from_address(int(message))
-        if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID_STOP:
-            if self.auto_running:
-                self.pause_auto_mode("Stopped by hotkey")
-                self.status_label.setText("Automatic takeover stopped by global hotkey Numpad 1.")
-            else:
-                self.status_label.setText("Global hotkey Numpad 1 received. Automatic takeover is not running.")
-            return True, 0
-        return super().nativeEvent(eventType, message)
-
-    def closeEvent(self, event):
-        self.unregister_global_hotkeys()
-        super().closeEvent(event)
 
 
 def main():

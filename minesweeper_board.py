@@ -30,6 +30,12 @@ class InferenceResult:
     best_guess_prob: Optional[float]
 
 
+@dataclass
+class ConstraintBlock:
+    number_cells: Set[Pos]
+    unknown_cells: List[Pos]
+    constraints: List[Tuple[Set[Pos], int]]
+
 class Board:
     """
     扫雷逻辑层棋盘类
@@ -97,6 +103,148 @@ class Board:
     def copy_state(self) -> np.ndarray:
         return self.state.copy()
 
+    def build_constraint_blocks(self) -> List[ConstraintBlock]:
+        """
+        将 frontier 约束拆成若干独立连通块。
+        不同块之间没有共享未知格，可以独立求解。
+        """
+        frontier_nums = set(self.frontier_numbers())
+        visited_numbers: Set[Pos] = set()
+        blocks: List[ConstraintBlock] = []
+
+        for start in frontier_nums:
+            if start in visited_numbers:
+                continue
+
+            # BFS/DFS 扩张一个块
+            block_numbers: Set[Pos] = set()
+            block_unknowns: Set[Pos] = set()
+
+            stack = [start]
+            visited_numbers.add(start)
+
+            while stack:
+                num_pos = stack.pop()
+                block_numbers.add(num_pos)
+
+                unknowns = set(self.unknown_neighbors(num_pos))
+                block_unknowns.update(unknowns)
+
+                # 找所有与这些 unknown 相邻的 frontier 数字格
+                for u in unknowns:
+                    for nb in self.get_neighbors(u):
+                        if nb in frontier_nums and nb not in visited_numbers:
+                            visited_numbers.add(nb)
+                            stack.append(nb)
+
+            constraints: List[Tuple[Set[Pos], int]] = []
+            for num_pos in block_numbers:
+                unknown_set, remaining_mines = self.get_constraint(num_pos)
+                if unknown_set:
+                    constraints.append((set(unknown_set), remaining_mines))
+
+            blocks.append(
+                ConstraintBlock(
+                    number_cells=block_numbers,
+                    unknown_cells=list(block_unknowns),
+                    constraints=constraints,
+                )
+            )
+
+        return blocks
+
+    def enumerate_block_solutions(
+        self, block: ConstraintBlock
+    ) -> Tuple[int, Dict[Pos, int]]:
+        """
+        枚举一个 block 的所有合法解。
+
+        返回：
+        - total_solutions: 合法解总数
+        - mine_counts[pos]: 在多少个合法解中，pos 是雷
+        """
+        unknowns = block.unknown_cells
+        constraints = block.constraints
+
+        total_solutions = 0
+        mine_counts: Dict[Pos, int] = {pos: 0 for pos in unknowns}
+
+        n = len(unknowns)
+        if n == 0:
+            return 0, mine_counts
+
+        # 给每个未知格编号
+        idx_of = {pos: i for i, pos in enumerate(unknowns)}
+
+        # 把约束里的 Pos 集合转成索引集合，后面会更快
+        indexed_constraints: List[Tuple[List[int], int]] = []
+        for cell_set, mines in constraints:
+            idxs = [idx_of[pos] for pos in cell_set if pos in idx_of]
+            indexed_constraints.append((idxs, mines))
+
+        # 暴力枚举所有布置
+        for mask in range(1 << n):
+            valid = True
+
+            for idxs, need_mines in indexed_constraints:
+                cnt = 0
+                for i in idxs:
+                    if (mask >> i) & 1:
+                        cnt += 1
+                if cnt != need_mines:
+                    valid = False
+                    break
+
+            if not valid:
+                continue
+
+            total_solutions += 1
+
+            for pos, i in idx_of.items():
+                if (mask >> i) & 1:
+                    mine_counts[pos] += 1
+
+        return total_solutions, mine_counts
+    
+    def infer_by_enumeration(self) -> Tuple[Set[Pos], Set[Pos]]:
+        """
+        使用 frontier 分块 + 块内合法解枚举进行推理。
+        同时刷新 prob 中 frontier 未知格的概率。
+        """
+        self._sync_prob_with_state()
+
+        safe_to_open: Set[Pos] = set()
+        must_flag: Set[Pos] = set()
+
+        blocks = self.build_constraint_blocks()
+
+        for block in blocks:
+            n = len(block.unknown_cells)
+
+            # 块太大时先跳过，避免爆炸
+            if n > 15:
+                continue
+
+            total_solutions, mine_counts = self.enumerate_block_solutions(block)
+
+            if total_solutions == 0:
+                # 说明识别或已有状态可能矛盾
+                continue
+
+            for pos in block.unknown_cells:
+                p = mine_counts[pos] / total_solutions
+                self.prob[pos.r, pos.c] = float(p)
+
+                if p == 0.0:
+                    safe_to_open.add(pos)
+                elif p == 1.0:
+                    must_flag.add(pos)
+
+        overlap = safe_to_open & must_flag
+        if overlap:
+            raise RuntimeError(f"枚举推理出现冲突: {overlap}")
+
+        return safe_to_open, must_flag
     # =========================
     # 状态判断
     # =========================
@@ -437,6 +585,16 @@ class Board:
                 best_guess_prob=None,
             )
 
+        # ===== 新增：分块枚举 =====
+        safe2, flag2 = self.infer_by_enumeration()
+        if safe2 or flag2:
+            return InferenceResult(
+                safe_to_open=safe2,
+                must_flag=flag2,
+                best_guess=None,
+                best_guess_prob=None,
+            )
+            
         prob = self.estimate_probabilities_local()
 
         best_guess: Optional[Pos] = None
