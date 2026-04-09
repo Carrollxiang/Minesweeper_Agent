@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import ImageGrab
+
+from minesweeper_board import Board, InferenceResult
+
+TEMPLATE_DIR = "templates_png"
+DEFAULT_ROWS = 16
+DEFAULT_COLS = 30
+DEFAULT_REGION = (95, 329, 998, 812)
+
+TEMPLATE_SIZE = (24, 24)
+USE_COLOR = True
+MATCH_METHOD = "mae"
+SHOW_LABELS = True
+SHOW_SCORE = True
+
+STATE_MAP = {
+    "closed": -2,
+    "flag": -1,
+    "type0": 0,
+    "type1": 1,
+    "type2": 2,
+    "type3": 3,
+    "type4": 4,
+    "type5": 5,
+    "type6": 6,
+    "type7": 7,
+    "type8": 8,
+    "mine": 9,
+    "mine_red": 10,
+}
+
+VALID_TEMPLATE_NAMES = [
+    "closed",
+    "flag",
+    "type0",
+    "type1",
+    "type2",
+    "type3",
+    "type4",
+    "type5",
+    "type6",
+    "type7",
+    "type8",
+]
+
+
+@dataclass
+class BoardGeometry:
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    rows: int
+    cols: int
+
+    @property
+    def width(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def height(self) -> int:
+        return self.y1 - self.y0
+
+    @property
+    def cell_w(self) -> float:
+        return self.width / self.cols
+
+    @property
+    def cell_h(self) -> float:
+        return self.height / self.rows
+
+    def cell_rect(self, r: int, c: int):
+        x_start = int(round(c * self.cell_w))
+        x_end = int(round((c + 1) * self.cell_w))
+        y_start = int(round(r * self.cell_h))
+        y_end = int(round((r + 1) * self.cell_h))
+        return x_start, y_start, x_end, y_end
+
+
+@dataclass
+class RecognitionResult:
+    geometry: BoardGeometry
+    captured_image: np.ndarray
+    preview_image: np.ndarray
+    recognized_state: np.ndarray
+    board_info: list[list[dict]]
+
+
+@dataclass
+class BoardAnalysis:
+    board: Board
+    consistency_errors: list[str]
+    inference: InferenceResult
+    probability_matrix: np.ndarray
+
+
+def load_templates(template_dir: str, use_color: bool = True):
+    template_dir_path = Path(template_dir)
+    if not template_dir_path.exists():
+        raise FileNotFoundError(f"Template directory does not exist: {template_dir_path}")
+
+    templates = {}
+    for png_path in sorted(template_dir_path.glob("*.png")):
+        name = png_path.stem
+        if name not in VALID_TEMPLATE_NAMES:
+            continue
+
+        read_mode = cv2.IMREAD_COLOR if use_color else cv2.IMREAD_GRAYSCALE
+        img = cv2.imread(str(png_path), read_mode)
+        if img is None:
+            continue
+
+        templates[name] = cv2.resize(img, TEMPLATE_SIZE, interpolation=cv2.INTER_AREA)
+
+    if not templates:
+        raise RuntimeError("No templates were loaded successfully.")
+    return templates
+
+
+def capture_region(geom: BoardGeometry) -> np.ndarray:
+    if geom.width <= 0 or geom.height <= 0:
+        raise ValueError("The capture region must have positive width and height.")
+
+    pil_img = ImageGrab.grab(bbox=(geom.x0, geom.y0, geom.x1, geom.y1), all_screens=True)
+    rgb = np.array(pil_img)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def crop_cell(img: np.ndarray, geom: BoardGeometry, r: int, c: int):
+    x0, y0, x1, y1 = geom.cell_rect(r, c)
+    return img[y0:y1, x0:x1].copy()
+
+
+def preprocess_cell(cell: np.ndarray, use_color: bool = True):
+    h, w = cell.shape[:2]
+    if h < 6 or w < 6:
+        return None
+
+    pad_x = max(1, int(round(w * 0.08)))
+    pad_y = max(1, int(round(h * 0.08)))
+    x0, y0 = pad_x, pad_y
+    x1, y1 = w - pad_x, h - pad_y
+    cropped = cell if x1 <= x0 or y1 <= y0 else cell[y0:y1, x0:x1]
+
+    resized = cv2.resize(cropped, TEMPLATE_SIZE, interpolation=cv2.INTER_AREA)
+    if not use_color:
+        resized = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    return resized
+
+
+def score_mae(a, b):
+    return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32))))
+
+
+def score_mse(a, b):
+    diff = a.astype(np.float32) - b.astype(np.float32)
+    return float(np.mean(diff * diff))
+
+
+def score_ncc(a, b):
+    a = a.astype(np.float32) - a.mean()
+    b = b.astype(np.float32) - b.mean()
+    denom = (np.linalg.norm(a) * np.linalg.norm(b)) + 1e-8
+    return float(np.sum(a * b) / denom)
+
+
+def compare_with_templates(cell_proc, templates, method="mae"):
+    scores = []
+    for name, tmpl in templates.items():
+        if method == "mae":
+            score = score_mae(cell_proc, tmpl)
+        elif method == "mse":
+            score = score_mse(cell_proc, tmpl)
+        elif method == "ncc":
+            score = score_ncc(cell_proc, tmpl)
+        else:
+            raise ValueError(f"Unknown match method: {method}")
+        scores.append((name, score))
+
+    if method in ("mae", "mse"):
+        scores.sort(key=lambda item: item[1])
+    else:
+        scores.sort(key=lambda item: -item[1])
+
+    best = scores[0]
+    second = scores[1] if len(scores) > 1 else None
+    return best, second, scores
+
+
+def classify_cell(cell_bgr, templates, use_color=True, method="mae"):
+    cell_proc = preprocess_cell(cell_bgr, use_color=use_color)
+    if cell_proc is None:
+        return {
+            "name": "unknown",
+            "state": 99,
+            "score": None,
+            "second_name": None,
+            "second_score": None,
+            "margin": None,
+        }
+
+    best, second, _ = compare_with_templates(cell_proc, templates, method=method)
+    best_name, best_score = best
+    second_name, second_score = second if second is not None else (None, None)
+
+    if second is None:
+        margin = None
+    elif method in ("mae", "mse"):
+        margin = second_score - best_score
+    else:
+        margin = best_score - second_score
+
+    return {
+        "name": best_name,
+        "state": STATE_MAP.get(best_name, 99),
+        "score": best_score,
+        "second_name": second_name,
+        "second_score": second_score,
+        "margin": margin,
+    }
+
+
+def draw_grid_and_labels(img, geom: BoardGeometry, board_info, match_method="mae"):
+    vis = img.copy()
+
+    for r in range(geom.rows + 1):
+        y = int(round(r * geom.cell_h))
+        cv2.line(vis, (0, y), (geom.width, y), (0, 255, 0), 1)
+
+    for c in range(geom.cols + 1):
+        x = int(round(c * geom.cell_w))
+        cv2.line(vis, (x, 0), (x, geom.height), (0, 255, 0), 1)
+
+    if SHOW_LABELS:
+        for r in range(geom.rows):
+            for c in range(geom.cols):
+                info = board_info[r][c]
+                x0, y0, x1, y1 = geom.cell_rect(r, c)
+                cv2.putText(
+                    vis,
+                    info["name"],
+                    (x0 + 2, y0 + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4,
+                    (0, 0, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+                if SHOW_SCORE and info["score"] is not None:
+                    score_text = f"{info['score']:.1f}" if match_method in ("mae", "mse") else f"{info['score']:.3f}"
+                    cv2.putText(
+                        vis,
+                        score_text,
+                        (x0 + 2, y0 + max(24, (y1 - y0) - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.3,
+                        (255, 0, 0),
+                        1,
+                        cv2.LINE_AA,
+                    )
+
+    return vis
+
+
+class TemplateMatchingRecognizer:
+    def __init__(
+        self,
+        template_dir: str = TEMPLATE_DIR,
+        use_color: bool = USE_COLOR,
+        match_method: str = MATCH_METHOD,
+    ):
+        self.use_color = use_color
+        self.match_method = match_method
+        self.templates = load_templates(template_dir, use_color=use_color)
+
+    def recognize_board(self, geom: BoardGeometry) -> RecognitionResult:
+        img = capture_region(geom)
+        board_states = []
+        board_info = []
+
+        for r in range(geom.rows):
+            row_states = []
+            row_info = []
+            for c in range(geom.cols):
+                cell = crop_cell(img, geom, r, c)
+                info = classify_cell(cell, self.templates, use_color=self.use_color, method=self.match_method)
+                row_states.append(info["state"])
+                row_info.append(info)
+            board_states.append(row_states)
+            board_info.append(row_info)
+
+        recognized_state = np.array(board_states, dtype=np.int16)
+        preview_image = draw_grid_and_labels(img, geom, board_info, match_method=self.match_method)
+        return RecognitionResult(
+            geometry=geom,
+            captured_image=img,
+            preview_image=preview_image,
+            recognized_state=recognized_state,
+            board_info=board_info,
+        )
+
+
+def analyze_recognized_state(
+    recognized_state: np.ndarray,
+    board: Optional[Board] = None,
+    total_mines: Optional[int] = None,
+) -> BoardAnalysis:
+    rows, cols = recognized_state.shape
+    if board is None or board.rows != rows or board.cols != cols:
+        board = Board(rows=rows, cols=cols, total_mines=total_mines)
+
+    board.update_from_recognition(recognized_state)
+    consistency_errors = board.check_local_consistency()
+    inference = board.infer_next_moves()
+    probability_matrix = board.prob.copy()
+
+    return BoardAnalysis(
+        board=board,
+        consistency_errors=consistency_errors,
+        inference=inference,
+        probability_matrix=probability_matrix,
+    )
