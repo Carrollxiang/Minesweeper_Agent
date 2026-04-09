@@ -237,7 +237,48 @@ def classify_cell(cell_bgr, templates, use_color=True, method="mae"):
     }
 
 
-def draw_grid_and_labels(img, geom: BoardGeometry, board_info, match_method="mae"):
+def state_to_template_name(state: int) -> str:
+    if state == -2:
+        return "closed"
+    if state == -1:
+        return "flag"
+    if 0 <= state <= 8:
+        return f"type{state}"
+    if state == 9:
+        return "mine"
+    if state == 10:
+        return "mine_red"
+    return "unknown"
+
+
+def info_from_state(state: int) -> dict:
+    return {
+        "name": state_to_template_name(state),
+        "state": state,
+        "score": None,
+        "second_name": None,
+        "second_score": None,
+        "margin": None,
+    }
+
+
+def should_classify_cell(
+    board: Optional[Board],
+    geom: BoardGeometry,
+    r: int,
+    c: int,
+    incremental: bool,
+) -> bool:
+    if board is None or not incremental:
+        return True
+    if board.rows != geom.rows or board.cols != geom.cols:
+        return True
+
+    current_state = int(board.state[r, c])
+    return current_state in (-2, 99)
+
+
+def draw_grid_overlay(img, geom: BoardGeometry):
     vis = img.copy()
 
     for r in range(geom.rows + 1):
@@ -247,35 +288,6 @@ def draw_grid_and_labels(img, geom: BoardGeometry, board_info, match_method="mae
     for c in range(geom.cols + 1):
         x = int(round(c * geom.cell_w))
         cv2.line(vis, (x, 0), (x, geom.height), (0, 255, 0), 1)
-
-    if SHOW_LABELS:
-        for r in range(geom.rows):
-            for c in range(geom.cols):
-                info = board_info[r][c]
-                x0, y0, x1, y1 = geom.cell_rect(r, c)
-                cv2.putText(
-                    vis,
-                    info["name"],
-                    (x0 + 2, y0 + 14),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.4,
-                    (0, 0, 255),
-                    1,
-                    cv2.LINE_AA,
-                )
-
-                if SHOW_SCORE and info["score"] is not None:
-                    score_text = f"{info['score']:.1f}" if match_method in ("mae", "mse") else f"{info['score']:.3f}"
-                    cv2.putText(
-                        vis,
-                        score_text,
-                        (x0 + 2, y0 + max(24, (y1 - y0) - 4)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.3,
-                        (255, 0, 0),
-                        1,
-                        cv2.LINE_AA,
-                    )
 
     return vis
 
@@ -291,24 +303,36 @@ class TemplateMatchingRecognizer:
         self.match_method = match_method
         self.templates = load_templates(template_dir, use_color=use_color)
 
-    def recognize_board(self, geom: BoardGeometry) -> RecognitionResult:
+    def recognize_board(
+        self,
+        geom: BoardGeometry,
+        board: Optional[Board] = None,
+        incremental: bool = False,
+    ) -> RecognitionResult:
         img = capture_region(geom)
-        board_states = []
-        board_info = []
+        if board is not None and board.rows == geom.rows and board.cols == geom.cols:
+            recognized_state = board.copy_state()
+            board_info = [
+                [info_from_state(int(recognized_state[r, c])) for c in range(geom.cols)]
+                for r in range(geom.rows)
+            ]
+        else:
+            recognized_state = np.full((geom.rows, geom.cols), 99, dtype=np.int16)
+            board_info = [
+                [info_from_state(99) for _ in range(geom.cols)]
+                for _ in range(geom.rows)
+            ]
 
         for r in range(geom.rows):
-            row_states = []
-            row_info = []
             for c in range(geom.cols):
+                if not should_classify_cell(board, geom, r, c, incremental):
+                    continue
                 cell = crop_cell(img, geom, r, c)
                 info = classify_cell(cell, self.templates, use_color=self.use_color, method=self.match_method)
-                row_states.append(info["state"])
-                row_info.append(info)
-            board_states.append(row_states)
-            board_info.append(row_info)
+                recognized_state[r, c] = info["state"]
+                board_info[r][c] = info
 
-        recognized_state = np.array(board_states, dtype=np.int16)
-        preview_image = draw_grid_and_labels(img, geom, board_info, match_method=self.match_method)
+        preview_image = draw_grid_overlay(img, geom)
         return RecognitionResult(
             geometry=geom,
             captured_image=img,

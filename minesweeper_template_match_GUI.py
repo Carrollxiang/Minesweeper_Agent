@@ -211,12 +211,12 @@ class MinesweeperRecognizerWindow(QMainWindow):
             self.takeover_button.setText(f"Paused ({status_text})")
             self.takeover_button.setStyleSheet("background-color: #c62828; color: white; font-weight: bold;")
 
-    def refresh_recognition(self) -> tuple[BoardGeometry, BoardAnalysis]:
+    def refresh_recognition(self, incremental: bool = False) -> tuple[BoardGeometry, BoardAnalysis]:
         geom = self.current_geometry()
         if geom.x1 <= geom.x0 or geom.y1 <= geom.y0:
             raise ValueError("Bottom-right coordinates must be greater than top-left coordinates.")
 
-        recognition = self.recognizer.recognize_board(geom)
+        recognition = self.recognizer.recognize_board(geom, board=self.board, incremental=incremental)
         analysis = analyze_recognized_state(recognition.recognized_state, board=self.board)
         self.board = analysis.board
 
@@ -236,9 +236,10 @@ class MinesweeperRecognizerWindow(QMainWindow):
             return
 
         try:
+            self.board = None
             self.capture_button.setEnabled(False)
             self.set_auto_button_state(True, "Running")
-            self.run_auto_cycle()
+            self.run_auto_cycle(incremental=False)
         except Exception as exc:
             self.capture_button.setEnabled(True)
             self.set_auto_button_state(False, "Error")
@@ -250,12 +251,12 @@ class MinesweeperRecognizerWindow(QMainWindow):
         self.capture_button.setEnabled(True)
         self.set_auto_button_state(False, reason)
 
-    def run_auto_cycle(self):
+    def run_auto_cycle(self, incremental: bool = True):
         if not self.auto_running:
             return
 
         try:
-            geom, analysis = self.refresh_recognition()
+            geom, analysis = self.refresh_recognition(incremental=incremental)
             actions = build_click_actions(geom, analysis)
 
             if not actions:
@@ -275,7 +276,7 @@ class MinesweeperRecognizerWindow(QMainWindow):
 
     def capture_and_update(self):
         try:
-            self.refresh_recognition()
+            self.refresh_recognition(incremental=False)
         except Exception as exc:
             self.status_label.setText(f"Recognition failed: {exc}")
             QMessageBox.critical(self, "Recognition Failed", str(exc))
