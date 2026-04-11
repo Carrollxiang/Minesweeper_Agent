@@ -16,7 +16,7 @@ from minesweeper_board import Board, InferenceResult, Pos
 TEMPLATE_DIR = "templates_png"
 DEFAULT_ROWS = 16
 DEFAULT_COLS = 30
-DEFAULT_REGION = (15, 68, 615, 388)
+DEFAULT_REGION = (15, 69, 615, 389)
 WINDOW_TITLE_KEYWORD = "Minesweeper Arbiter"
 
 TEMPLATE_SIZE = (20, 20)
