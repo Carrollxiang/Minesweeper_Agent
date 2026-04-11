@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import ctypes
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
 import cv2
 import numpy as np
 import pyautogui
+import win32gui
 from PIL import ImageGrab
 
 from minesweeper_board import Board, InferenceResult, Pos
@@ -14,9 +16,10 @@ from minesweeper_board import Board, InferenceResult, Pos
 TEMPLATE_DIR = "templates_png"
 DEFAULT_ROWS = 16
 DEFAULT_COLS = 30
-DEFAULT_REGION = (95, 329, 998, 812)
+DEFAULT_REGION = (15, 68, 615, 388)
+WINDOW_TITLE_KEYWORD = "Minesweeper Arbiter"
 
-TEMPLATE_SIZE = (24, 24)
+TEMPLATE_SIZE = (20, 20)
 USE_COLOR = True
 MATCH_METHOD = "mae"
 SHOW_LABELS = True
@@ -56,6 +59,25 @@ NON_NUMBER_TEMPLATE_NAMES = ["closed", "flag", "type0"]
 NUMBER_TEMPLATE_NAMES = ["type1", "type2", "type3", "type4", "type5", "type6", "type7", "type8"]
 COLOR_NUMBER_TEMPLATE_NAMES = ["type1", "type2", "type3", "type4", "type5", "type6"]
 
+user32 = ctypes.windll.user32
+
+
+def enable_high_dpi_awareness() -> None:
+    # Prefer Per-Monitor V2 so Win32 coordinates and screenshots use physical pixels.
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+enable_high_dpi_awareness()
+
 
 @dataclass
 class BoardGeometry:
@@ -65,6 +87,11 @@ class BoardGeometry:
     y1: int
     rows: int
     cols: int
+    window_title_keyword: str = WINDOW_TITLE_KEYWORD
+    capture_screen_x: int = 0
+    capture_screen_y: int = 0
+    capture_width: int = 0
+    capture_height: int = 0
 
     @property
     def width(self) -> int:
@@ -81,6 +108,22 @@ class BoardGeometry:
     @property
     def cell_h(self) -> float:
         return self.height / self.rows
+
+    @property
+    def screen_x0(self) -> int:
+        return self.capture_screen_x + self.x0
+
+    @property
+    def screen_y0(self) -> int:
+        return self.capture_screen_y + self.y0
+
+    @property
+    def screen_x1(self) -> int:
+        return self.capture_screen_x + self.x1
+
+    @property
+    def screen_y1(self) -> int:
+        return self.capture_screen_y + self.y1
 
     def cell_rect(self, r: int, c: int):
         x_start = int(round(c * self.cell_w))
@@ -115,6 +158,31 @@ class ClickAction:
     screen_y: int
 
 
+def find_window_by_title(keyword: str) -> Optional[int]:
+    result: list[int] = []
+
+    def enum_handler(hwnd, _):
+        title = win32gui.GetWindowText(hwnd)
+        if keyword.lower() in title.lower() and win32gui.IsWindowVisible(hwnd):
+            result.append(hwnd)
+
+    win32gui.EnumWindows(enum_handler, None)
+    return result[0] if result else None
+
+
+def get_client_rect_on_screen(hwnd: int) -> tuple[int, int, int, int]:
+    left, top, right, bottom = win32gui.GetClientRect(hwnd)
+    screen_left, screen_top = win32gui.ClientToScreen(hwnd, (0, 0))
+    return screen_left, screen_top, screen_left + (right - left), screen_top + (bottom - top)
+
+
+def capture_window_client(hwnd: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    client_rect = get_client_rect_on_screen(hwnd)
+    pil_img = ImageGrab.grab(bbox=client_rect, all_screens=True)
+    rgb = np.array(pil_img)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), client_rect
+
+
 def load_templates(template_dir: str, use_color: bool = True):
     template_dir_path = Path(template_dir)
     if not template_dir_path.exists():
@@ -138,13 +206,35 @@ def load_templates(template_dir: str, use_color: bool = True):
     return templates
 
 
-def capture_region(geom: BoardGeometry) -> np.ndarray:
+def capture_region(geom: BoardGeometry) -> tuple[np.ndarray, BoardGeometry]:
     if geom.width <= 0 or geom.height <= 0:
         raise ValueError("The capture region must have positive width and height.")
 
-    pil_img = ImageGrab.grab(bbox=(geom.x0, geom.y0, geom.x1, geom.y1), all_screens=True)
-    rgb = np.array(pil_img)
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    hwnd = find_window_by_title(geom.window_title_keyword)
+    if hwnd is None:
+        raise RuntimeError(f"Window not found: {geom.window_title_keyword}")
+
+    full_img, client_rect = capture_window_client(hwnd)
+    client_left, client_top, client_right, client_bottom = client_rect
+    client_width = client_right - client_left
+    client_height = client_bottom - client_top
+
+    if geom.x0 < 0 or geom.y0 < 0 or geom.x1 > client_width or geom.y1 > client_height:
+        raise ValueError(
+            "Relative region is outside the captured window client area. "
+            f"region=({geom.x0}, {geom.y0}) -> ({geom.x1}, {geom.y1}), "
+            f"client_size={client_width} x {client_height}"
+        )
+
+    cropped = full_img[geom.y0:geom.y1, geom.x0:geom.x1].copy()
+    resolved_geom = replace(
+        geom,
+        capture_screen_x=client_left,
+        capture_screen_y=client_top,
+        capture_width=client_width,
+        capture_height=client_height,
+    )
+    return cropped, resolved_geom
 
 
 def crop_cell(img: np.ndarray, geom: BoardGeometry, r: int, c: int):
@@ -439,25 +529,25 @@ class TemplateMatchingRecognizer:
         board: Optional[Board] = None,
         incremental: bool = False,
     ) -> RecognitionResult:
-        img = capture_region(geom)
-        if board is not None and board.rows == geom.rows and board.cols == geom.cols:
+        img, resolved_geom = capture_region(geom)
+        if board is not None and board.rows == resolved_geom.rows and board.cols == resolved_geom.cols:
             recognized_state = board.copy_state()
             board_info = [
-                [info_from_state(int(recognized_state[r, c])) for c in range(geom.cols)]
-                for r in range(geom.rows)
+                [info_from_state(int(recognized_state[r, c])) for c in range(resolved_geom.cols)]
+                for r in range(resolved_geom.rows)
             ]
         else:
-            recognized_state = np.full((geom.rows, geom.cols), 99, dtype=np.int16)
+            recognized_state = np.full((resolved_geom.rows, resolved_geom.cols), 99, dtype=np.int16)
             board_info = [
-                [info_from_state(99) for _ in range(geom.cols)]
-                for _ in range(geom.rows)
+                [info_from_state(99) for _ in range(resolved_geom.cols)]
+                for _ in range(resolved_geom.rows)
             ]
 
-        for r in range(geom.rows):
-            for c in range(geom.cols):
-                if not should_classify_cell(board, geom, r, c, incremental):
+        for r in range(resolved_geom.rows):
+            for c in range(resolved_geom.cols):
+                if not should_classify_cell(board, resolved_geom, r, c, incremental):
                     continue
-                cell = crop_cell(img, geom, r, c)
+                cell = crop_cell(img, resolved_geom, r, c)
                 info = classify_cell(
                     cell,
                     self.templates,
@@ -468,9 +558,9 @@ class TemplateMatchingRecognizer:
                 recognized_state[r, c] = info["state"]
                 board_info[r][c] = info
 
-        preview_image = draw_grid_overlay(img, geom)
+        preview_image = draw_grid_overlay(img, resolved_geom)
         return RecognitionResult(
-            geometry=geom,
+            geometry=resolved_geom,
             captured_image=img,
             preview_image=preview_image,
             recognized_state=recognized_state,
@@ -501,8 +591,8 @@ def analyze_recognized_state(
 
 
 def cell_center_on_screen(geom: BoardGeometry, pos: Pos) -> tuple[int, int]:
-    x = int(round(geom.x0 + (pos.c + 0.5) * geom.cell_w))
-    y = int(round(geom.y0 + (pos.r + 0.5) * geom.cell_h))
+    x = int(round(geom.screen_x0 + (pos.c + 0.5) * geom.cell_w))
+    y = int(round(geom.screen_y0 + (pos.r + 0.5) * geom.cell_h))
     return x, y
 
 

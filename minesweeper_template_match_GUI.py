@@ -219,15 +219,20 @@ class MinesweeperRecognizerWindow(QMainWindow):
         recognition = self.recognizer.recognize_board(geom, board=self.board, incremental=incremental)
         analysis = analyze_recognized_state(recognition.recognized_state, board=self.board)
         self.board = analysis.board
+        resolved_geom = recognition.geometry
 
         self.result_text.setPlainText(analysis.board.board_text())
         self.inference_text.setPlainText(format_inference_text(analysis))
         self.preview_label.setPixmap(cv_to_qpixmap(recognition.preview_image))
         self.status_label.setText(
-            f"Updated successfully. Region=({geom.x0}, {geom.y0}) -> ({geom.x1}, {geom.y1}), "
-            f"grid={geom.rows} x {geom.cols}, cell={geom.cell_w:.2f} x {geom.cell_h:.2f}px"
+            f"Updated successfully. Relative region=({resolved_geom.x0}, {resolved_geom.y0}) -> "
+            f"({resolved_geom.x1}, {resolved_geom.y1}), screen=({resolved_geom.screen_x0}, "
+            f"{resolved_geom.screen_y0}) -> ({resolved_geom.screen_x1}, {resolved_geom.screen_y1}), "
+            f"client={resolved_geom.capture_width} x {resolved_geom.capture_height}, "
+            f"grid={resolved_geom.rows} x {resolved_geom.cols}, "
+            f"cell={resolved_geom.cell_w:.2f} x {resolved_geom.cell_h:.2f}px"
         )
-        return geom, analysis
+        return resolved_geom, analysis
 
     def toggle_auto_mode(self):
         if self.auto_running:

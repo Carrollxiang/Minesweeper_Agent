@@ -11,7 +11,7 @@ INPUT_DIR = "templates_svg"     # 存放 svg 的目录
 OUTPUT_DIR = "templates_png"    # 输出 png 的目录
 
 # 输出固定尺寸
-OUT_SIZE = (24, 24)             # 你可以改成 (32, 32) / (48, 48) / (64, 64)
+OUT_SIZE = (20, 20)             # 你可以改成 (32, 32) / (48, 48) / (64, 64)
 
 # 背景是否保留透明
 KEEP_ALPHA = True               # True: RGBA, False: 转白底 RGB
